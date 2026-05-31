@@ -1,0 +1,174 @@
+
+
+import multiprocessing as mp
+import os
+import time
+import sys
+import fcntl
+import atexit
+
+
+# --------------------- Single instance lock ---------------------
+def lock_single_instance(lock_file_path="/tmp/lab5_starvation.lock"):
+    """Забезпечує запуск лише одного екземпляра програми."""
+    global lock_fd
+    lock_fd = open(lock_file_path, 'w')
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (IOError, OSError):
+        print("Помилка: програма вже запущена. Завершення роботи.")
+        sys.exit(1)
+    atexit.register(lambda: (fcntl.flock(lock_fd, fcntl.LOCK_UN), lock_fd.close()))
+
+
+# --------------------- Встановлення пріоритету (nice) ---------------------
+def set_priority(nice_value):
+   
+    try:
+        os.nice(nice_value)
+        print(f"[{mp.current_process().name}] Встановлено nice={nice_value}", flush=True)
+    except PermissionError:
+        print(f"[{mp.current_process().name}] Недостатньо прав для встановлення nice={nice_value}", flush=True)
+
+
+# --------------------- Дочірній процес (агресивний / високий пріоритет) ---------------------
+def high_priority_process(semaphore, pipe_send, counter, stop_event):
+    """Процес з високим пріоритетом (агресивно захоплює ресурс)."""
+    set_priority(0)   # високий пріоритет (nice=0)
+    local_count = 0
+
+    pipe_send.send(f"[ВИСОКИЙ] Запущено, pid={os.getpid()}")
+
+    while not stop_event.is_set():
+        # Захоплюємо семафор (без таймауту – блокується до отримання)
+        semaphore.acquire()
+        local_count += 1
+        # Надсилаємо повідомлення кожні 50 ітерацій, щоб не спамити
+        if local_count % 50 == 0:
+            pipe_send.send(f"[ВИСОКИЙ] Отримав ресурс {local_count} разів")
+        # Звільняємо семафор
+        semaphore.release()
+        # Майже відразу знову намагаємось захопити – агресивна поведінка
+        # (невелика затримка, щоб не перевантажувати CPU)
+        time.sleep(0.0001)
+
+    # Фінальна статистика
+    pipe_send.send(f"[ВИСОКИЙ] ЗАВЕРШЕНО: всього отримань = {local_count}")
+    pipe_send.close()
+
+
+# --------------------- Дочірній процес (слабкий / низький пріоритет) ---------------------
+def low_priority_process(semaphore, pipe_send, counter, stop_event):
+    """Процес з низьким пріоритетом – часто не встигає захопити ресурс (starvation)."""
+    set_priority(15)   # низький пріоритет (nice=15)
+    local_count = 0
+    timeout = 0.5      # секунд – як довго чекаємо на семафор
+
+    pipe_send.send(f"[НИЗЬКИЙ] Запущено, pid={os.getpid()}")
+
+    while not stop_event.is_set():
+        # Намагаємось захопити семафор із таймаутом
+        got = semaphore.acquire(timeout=timeout)
+        if got:
+            local_count += 1
+            pipe_send.send(f"[НИЗЬКИЙ] Отримав ресурс (всього {local_count} разів)")
+            semaphore.release()
+            # Трохи відпочиваємо, щоб не блокувати систему
+            time.sleep(0.05)
+        else:
+            # Не вдалося отримати семафор за timeout – starvation
+            pipe_send.send(f"[НИЗЬКИЙ] Таймаут! Ресурс не отримано (високий процес зайнятий)")
+
+    # Фінальна статистика
+    pipe_send.send(f"[НИЗЬКИЙ] ЗАВЕРШЕНО: всього отримань = {local_count}")
+    pipe_send.close()
+
+
+# --------------------- Головна функція ---------------------
+def main():
+    # Перевірка single instance
+    lock_single_instance()
+
+    print("=== ЛАБОРАТОРНА РОБОТА №5, ВАРІАНТ 2 ===")
+    print("Демонстрація проблеми 'нескінченне відтермінування' (starvation)\n")
+    print("Створюються два процеси з різними пріоритетами:")
+    print("  • Високий пріоритет (nice=0)  – агресивно захоплює спільний семафор")
+    print("  • Низький пріоритет (nice=15) – постійно 'не встигає' отримати доступ")
+    print("Чекаємо 8 секунд, потім завершуємо процеси.\n")
+
+    # Створення спільних об'єктів синхронізації
+    semaphore = mp.Semaphore(1)          # семафор (аналог м'ютекса) – значення 1
+    counter = mp.Value('i', 0)           # спільний лічильник (не обов'язковий, але для наочності)
+    stop_event = mp.Event()              # подія для завершення дочірніх процесів
+
+    # Створення каналу (pipe) для передачі повідомлень
+    parent_pipe, child_pipe = mp.Pipe(duplex=False)   # односторонній канал: дочірні пишуть, батько читає
+
+    # Запуск дочірніх процесів з різними пріоритетами
+    p_high = mp.Process(
+        target=high_priority_process,
+        name="HighPriority",
+        args=(semaphore, child_pipe, counter, stop_event)
+    )
+    p_low = mp.Process(
+        target=low_priority_process,
+        name="LowPriority",
+        args=(semaphore, child_pipe, counter, stop_event)
+    )
+
+    p_high.start()
+    p_low.start()
+
+    # Батьківський процес читає повідомлення з каналу та виводить їх
+    print("[ГОЛОВНИЙ] Починаю читання повідомлень з каналу...\n")
+    start_time = time.time()
+    duration = 8   # секунди роботи
+
+    try:
+        while time.time() - start_time < duration:
+            # Перевіряємо, чи є дані в каналі (неблокуюче читання з таймаутом)
+            if parent_pipe.poll(timeout=0.1):
+                msg = parent_pipe.recv()
+                print(msg)
+            # Можна також вивести залишок часу кожну секунду
+            # if int(time.time() - start_time) % 2 == 0:
+            #     print(f"[ГОЛОВНИЙ] Залишилось {duration - int(time.time() - start_time)} сек")
+    except KeyboardInterrupt:
+        print("\n[ГОЛОВНИЙ] Переривання від користувача...")
+    finally:
+        # Сигнал завершення дочірнім процесам
+        stop_event.set()
+        print("\n[ГОЛОВНИЙ] Сигнал завершення надіслано. Чекаю на закінчення процесів...")
+
+    # Очікуємо завершення дочірніх процесів (максимум 2 секунди)
+    p_high.join(timeout=2)
+    p_low.join(timeout=2)
+
+    # Якщо процеси не завершились – примусово завершуємо (на всяк випадок)
+    if p_high.is_alive():
+        p_high.terminate()
+    if p_low.is_alive():
+        p_low.terminate()
+
+    # Збираємо залишкові повідомлення з каналу
+    print("\n=== ЗАЛИШКОВІ ПОВІДОМЛЕННЯ З КАНАЛУ ===")
+    while parent_pipe.poll(timeout=0.1):
+        try:
+            msg = parent_pipe.recv()
+            print(msg)
+        except EOFError:
+            break
+
+    # Виведення підсумкової статистики (збираємо з останніх повідомлень)
+    print("\n=== ПІДСУМОК РОБОТИ ===")
+    print("Високопріоритетний процес постійно захоплював семафор,")
+    print("тоді як низькопріоритетний отримував доступ дуже рідко або жодного разу.")
+    print("Це класичний приклад проблеми 'нескінченне відтермінування' (starvation).")
+    print("На відміну від deadlock, процеси не заблоковані взаємно – просто")
+    print("через несправедливе планування один процес 'голодує'.")
+
+
+if __name__ == "__main__":
+    # Для macOS/Linux необхідно використовувати spawn (за замовчуванням)
+    mp.set_start_method('spawn', force=True)
+    main()
